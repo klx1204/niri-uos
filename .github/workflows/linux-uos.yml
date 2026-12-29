@@ -18,7 +18,7 @@ on:
       ref:
         description: 'niri ref to build (tag, branch or commit)'
         required: true
-        default: 'v26.04'
+        default: 'c8c137d15ad550a5b955b6079d8cae53525df57a'
   push:
     branches: [main]
 
@@ -73,6 +73,14 @@ jobs:
           echo /usr/local/lib/aarch64-linux-gnu > /etc/ld.so.conf.d/local.conf
           ldconfig
 
+      - name: Checkout niri upstream
+        uses: actions/checkout@v4
+        with:
+          repository: niri-wm/niri
+          ref: ${{ inputs.ref || 'c8c137d15ad550a5b955b6079d8cae53525df57a' }}
+          fetch-depth: 1
+          path: niri
+
       - name: Build private deps into /opt/niri
         shell: bash
         run: |
@@ -87,10 +95,18 @@ jobs:
             -Dtests=disabled -Dtools=disabled -Ddocumentation=disabled
           ninja -C /tmp/build-libevdev install
 
-          # libdisplay-info 0.4.0 (required by the Rust crate 0.4)
-          curl -fsSL https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/0.4.0/libdisplay-info-0.4.0.tar.gz \
+          # libdisplay-info: pick matching version for the Rust sys crate.
+          # 0.3.0 requires native < 0.4.0; 0.4.0 requires native >= 0.4.0.
+          LDI_CRATE=$(awk '/^name = "libdisplay-info-sys"/{f=1;next} f&&/^version = /{gsub(/"/,"",$3); print $3; exit}' niri/Cargo.lock)
+          case "$LDI_CRATE" in
+            0.3.0) LDI_NATIVE=0.3.0 ;;
+            0.4.0) LDI_NATIVE=0.4.0 ;;
+            *) echo "unsupported libdisplay-info-sys version: $LDI_CRATE" >&2; exit 1 ;;
+          esac
+          echo "libdisplay-info-sys=$LDI_CRATE native=$LDI_NATIVE"
+          curl -fsSL "https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/${LDI_NATIVE}/libdisplay-info-${LDI_NATIVE}.tar.gz" \
             | tar xz -C /tmp
-          meson setup /tmp/build-ldi /tmp/libdisplay-info-0.4.0 \
+          meson setup /tmp/build-ldi "/tmp/libdisplay-info-${LDI_NATIVE}" \
             --prefix="$PREFIX" --libdir=lib --buildtype=release
           ninja -C /tmp/build-ldi install
 
@@ -125,14 +141,6 @@ jobs:
             echo "ERROR: gbm.pc still visible to pkg-config" >&2
             exit 1
           fi
-
-      - name: Checkout niri upstream
-        uses: actions/checkout@v4
-        with:
-          repository: niri-wm/niri
-          ref: ${{ inputs.ref || 'v26.04' }}
-          fetch-depth: 1
-          path: niri
 
       - name: Rust 1.100.0
         shell: bash
