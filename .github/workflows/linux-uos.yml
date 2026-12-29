@@ -73,6 +73,11 @@ jobs:
           echo /usr/local/lib/aarch64-linux-gnu > /etc/ld.so.conf.d/local.conf
           ldconfig
 
+      - name: Checkout packaging repo
+        uses: actions/checkout@v4
+        with:
+          path: uos
+
       - name: Checkout niri upstream
         uses: actions/checkout@v4
         with:
@@ -169,12 +174,35 @@ jobs:
             exit 1
           fi
 
+          # libmali advertises EGL_KHR_fence_sync but only exports the KHR
+          # entry points (eglCreateSyncKHR, ...), not the EGL 1.5 core names.
+          # Smithay loads core names, causing "egl function was not loaded"
+          # when rendering. Vendor Smithay and map the core sync names to KHR.
+          SMITHAY_REV=$(awk '/^\[workspace.dependencies.smithay\]/{f=1;next} f&&/^rev = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
+          echo "SMITHAY_REV=$SMITHAY_REV"
+          mkdir -p ../vendor
+          rm -rf ../vendor/smithay
+          curl -fsSL "https://github.com/Smithay/smithay/archive/${SMITHAY_REV}.tar.gz" \
+            | tar xz -C ../vendor
+          mv "../vendor/smithay-${SMITHAY_REV}" ../vendor/smithay
+
+          patch -p1 -d ../vendor/smithay < ../uos/.uos/smithay-egl-fallback.patch
+          # Drop the vendored repo's [workspace] table so Cargo treats it as a
+          # plain path dependency.
+          sed -i '/^\[workspace\]/,/^\]$/d' ../vendor/smithay/Cargo.toml
+          cat >> Cargo.toml <<'EOF'
+
+          [patch."https://github.com/Smithay/smithay.git"]
+          smithay = { path = "../vendor/smithay" }
+          smithay-drm-extras = { path = "../vendor/smithay/smithay-drm-extras" }
+          EOF
+
           export RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,/opt/niri/lib"
           export CARGO_PROFILE_RELEASE_LTO=off
           export CARGO_PROFILE_RELEASE_DEBUG=0
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 
-          cargo build --release --locked --bin niri \
+          cargo build --release --bin niri \
             --no-default-features --features "dbus,systemd" 2>&1 | tee /tmp/cargo-build.log
 
           echo "== RPATH / NEEDED"

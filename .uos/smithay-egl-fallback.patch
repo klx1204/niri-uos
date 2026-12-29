@@ -1,0 +1,42 @@
+--- a/src/backend/egl/ffi.rs
++++ b/src/backend/egl/ffi.rs
+@@ -83,11 +83,37 @@
+     {
+         f
+     }
+-    let proc_address = constrain(|sym| unsafe { super::get_proc_address(sym) });
++    fn map_egl_sync_name(sym: &str) -> &str {
++        match sym {
++            "eglCreateSync" => "eglCreateSyncKHR",
++            "eglDestroySync" => "eglDestroySyncKHR",
++            "eglClientWaitSync" => "eglClientWaitSyncKHR",
++            "eglWaitSync" => "eglWaitSyncKHR",
++            "eglGetSyncAttrib" => "eglGetSyncAttribKHR",
++            other => other,
++        }
++    }
++
++    let proc_address = constrain(|sym| unsafe {
++        let mapped = map_egl_sync_name(sym);
++        let p = super::get_proc_address(mapped);
++        if !p.is_null() {
++            return p;
++        }
++        // libmali advertises EGL_KHR_fence_sync but only exports the KHR
++        // entry points, not the EGL 1.5 core aliases.
++        if let Ok(name) = CString::new(mapped) {
++            if let Ok(x) = egl::LIB.get::<*mut c_void>(name.as_bytes()) {
++                return *x as *const c_void;
++            }
++        }
++        ptr::null::<c_void>()
++    });
+ 
+     egl::LOAD.call_once(|| unsafe {
+         egl::load_with(|sym| {
+-            let name = CString::new(sym).unwrap();
++            let mapped = map_egl_sync_name(sym);
++            let name = CString::new(mapped).unwrap();
+             let symbol = egl::LIB.get::<*mut c_void>(name.as_bytes());
+             match symbol {
+                 Ok(x) => *x as *const _,
