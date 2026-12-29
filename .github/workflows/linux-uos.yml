@@ -157,9 +157,17 @@ jobs:
           export PKG_CONFIG_PATH="/usr/local/lib/aarch64-linux-gnu/pkgconfig:${PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           cd niri
 
-          # pango 1.42.4 == host pango; niri uses no v1_44-only pango API.
+          # pango 1.42.4 == host pango. The only pango 1.44 API niri uses is
+          # `Context::set_round_glyph_positions(false)`; drop those calls and
+          # lower the pango crate feature to v1_42. (Default rounding applies;
+          # pango 1.44 requires glib >= 2.59.2 which UOS 20 does not have.)
           sed -i 's/features = \["v1_44"\]/features = ["v1_42"]/' Cargo.toml
           grep -n 'pango = ' Cargo.toml
+          sed -i '/^[[:space:]]*layout\.context()\.set_round_glyph_positions(false);[[:space:]]*$/d' src/ui/*.rs
+          if grep -rn 'set_round_glyph_positions' src; then
+            echo "ERROR: set_round_glyph_positions still referenced" >&2
+            exit 1
+          fi
 
           export RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,/opt/niri/lib"
           export CARGO_PROFILE_RELEASE_LTO=off
