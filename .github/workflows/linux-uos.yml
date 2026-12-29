@@ -241,12 +241,21 @@ jobs:
           Package: niri
           Architecture: arm64
           EOF
+          set +e
           DEPENDS=$(dpkg-shlibdeps --ignore-missing-info -O \
+            -l"$ROOT/opt/niri/lib" -l/usr/local/lib/aarch64-linux-gnu \
             "$ROOT/usr/bin/niri" \
             $(find "$ROOT/opt/niri/lib" -name '*.so.*' -type f) 2>/tmp/shlibdeps.err \
             | sed -n 's/^shlibs:Depends=//p')
+          rc=$?
+          set -e
           cat /tmp/shlibdeps.err || true
+          echo "dpkg-shlibdeps rc=$rc"
           echo "DEPENDS(before) = $DEPENDS"
+          if [ -z "$DEPENDS" ]; then
+            echo "ERROR: dpkg-shlibdeps produced no Depends" >&2
+            exit 1
+          fi
           if ! echo "$DEPENDS" | grep -q 'libwayland-server0'; then
             DEPENDS="${DEPENDS}, libwayland-server0"
           fi
