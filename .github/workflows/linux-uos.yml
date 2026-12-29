@@ -284,7 +284,7 @@ jobs:
           echo "== package info"
           dpkg-deb -f "$DEB" Package Version Architecture Depends
           echo "== package contents (top)"
-          dpkg-deb -c "$DEB" | head -40
+          dpkg-deb -c "$DEB" | sed -n '1,40p'
           echo "DEB=$DEB" >> "$GITHUB_ENV"
 
       - name: Upload artifact
