@@ -1,0 +1,270 @@
+name: UOS 20 arm64 deb
+
+# Builds niri against glibc 2.28 (Debian 10 buster, what UOS 20 is based on)
+# inside a Debian 10 arm64 container, so the resulting .deb runs on UOS 20.
+# UOS-specific pieces:
+#   - old userspace lacks libinput >= 1.21, libseat, libdisplay-info 0.4;
+#     they are built from source into /opt/niri and bundled in the .deb.
+#   - pango 1.42.4 lacks the 1.44 API; niri only uses older pango APIs, so the
+#     pango crate feature is lowered to v1_42.
+#   - screencast (pipewire) is disabled: Debian 10/UOS pipewire is 0.3.15.
+#   - we must NOT let smithay detect gbm_bo_get_fd_for_plane /
+#     gbm_bo_create_with_modifiers2, because the host's libmali libgbm does not
+#     export them (only a small subset of gbm symbols).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'niri ref to build (tag, branch or commit)'
+        required: true
+        default: 'v26.04'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container: debian:10
+    timeout-minutes: 180
+    env:
+      PREFIX: /opt/niri
+
+    steps:
+      - name: Tools and headers (Debian 10 buster is archived)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /etc/apt/sources.list <<'EOF'
+          deb [trusted=yes] http://archive.debian.org/debian buster main
+          deb [trusted=yes] http://archive.debian.org/debian-security buster/updates main
+          EOF
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config git curl ca-certificates xz-utils file patch \
+            python3 ninja-build dpkg-dev \
+            libudev-dev libdrm-dev libxkbcommon-dev libpixman-1-dev \
+            libpango1.0-dev libglib2.0-dev libcairo2-dev \
+            libsystemd-dev libffi-dev libexpat1-dev \
+            libmtdev-dev hwdata libgbm1 libwayland-dev
+
+          # buster has meson 0.49, too old for libinput/seatd/libdisplay-info.
+          # Use meson 1.3.2 (supports python 3.7) with buster's ninja 1.8.2.
+          curl -fsSL https://github.com/mesonbuild/meson/releases/download/1.3.2/meson-1.3.2.tar.gz \
+            | tar xz -C /opt
+          printf '#!/bin/sh\nexec /usr/bin/python3 /opt/meson-1.3.2/meson.py "$@"\n' > /usr/local/bin/meson
+          chmod +x /usr/local/bin/meson
+          meson --version
+          ninja --version
+
+      - name: Build Wayland 1.21.0 (match host libwayland ABI)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL https://gitlab.freedesktop.org/wayland/wayland/-/archive/1.21.0/wayland-1.21.0.tar.gz \
+            | tar xz -C /tmp
+          meson setup /tmp/build-wayland /tmp/wayland-1.21.0 \
+            --prefix=/usr/local --libdir=lib/aarch64-linux-gnu --buildtype=release \
+            -Ddocumentation=false -Dtests=false -Ddtd_validation=false
+          ninja -C /tmp/build-wayland install
+          echo /usr/local/lib/aarch64-linux-gnu > /etc/ld.so.conf.d/local.conf
+          ldconfig
+
+      - name: Build private deps into /opt/niri
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/aarch64-linux-gnu/pkgconfig:${PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          # libevdev >= 1.10 (required by libinput 1.21)
+          curl -fsSL https://gitlab.freedesktop.org/libevdev/libevdev/-/archive/libevdev-1.13.4/libevdev-libevdev-1.13.4.tar.gz \
+            | tar xz -C /tmp
+          meson setup /tmp/build-libevdev /tmp/libevdev-libevdev-1.13.4 \
+            --prefix="$PREFIX" --libdir=lib --buildtype=release \
+            -Dtests=disabled -Dtools=disabled -Ddocumentation=disabled
+          ninja -C /tmp/build-libevdev install
+
+          # libdisplay-info 0.4.0 (required by the Rust crate 0.4)
+          curl -fsSL https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/0.4.0/libdisplay-info-0.4.0.tar.gz \
+            | tar xz -C /tmp
+          meson setup /tmp/build-ldi /tmp/libdisplay-info-0.4.0 \
+            --prefix="$PREFIX" --libdir=lib --buildtype=release
+          ninja -C /tmp/build-ldi install
+
+          # libseat (logind backend against buster/UOS systemd 241)
+          curl -fsSL https://github.com/kennylevinsen/seatd/archive/refs/tags/0.9.3.tar.gz \
+            | tar xz -C /tmp
+          meson setup /tmp/build-seatd /tmp/seatd-0.9.3 \
+            --prefix="$PREFIX" --libdir=lib --buildtype=release -Dwerror=false \
+            -Dlibseat-logind=systemd -Dlibseat-seatd=disabled \
+            -Dlibseat-builtin=disabled -Dserver=disabled \
+            -Dexamples=disabled -Dman-pages=disabled
+          ninja -C /tmp/build-seatd install
+
+          # libinput 1.21 (has dwtp + scroll button lock used by niri)
+          curl -fsSL https://gitlab.freedesktop.org/libinput/libinput/-/archive/1.21.0/libinput-1.21.0.tar.gz \
+            | tar xz -C /tmp
+          meson setup /tmp/build-libinput /tmp/libinput-1.21.0 \
+            --prefix="$PREFIX" --libdir=lib --buildtype=release \
+            -Dtests=false -Ddocumentation=false -Dlibwacom=false -Ddebug-gui=false
+          ninja -C /tmp/build-libinput install
+
+          echo "== installed private libs"
+          ls -la "$PREFIX/lib"
+          ls "$PREFIX/share/libinput" | head -5
+
+          # Provide -lgbm for linking but hide gbm.pc from pkg-config, so
+          # smithay does NOT enable gbm_bo_get_fd_for_plane /
+          # gbm_bo_create_with_modifiers2 (host libmali lacks them).
+          rm -f /usr/lib/aarch64-linux-gnu/pkgconfig/gbm.pc
+          ln -sf libgbm.so.1 /usr/lib/aarch64-linux-gnu/libgbm.so
+          if pkg-config --exists gbm; then
+            echo "ERROR: gbm.pc still visible to pkg-config" >&2
+            exit 1
+          fi
+
+      - name: Checkout niri upstream
+        uses: actions/checkout@v4
+        with:
+          repository: niri-wm/niri
+          ref: ${{ inputs.ref || 'v26.04' }}
+          fetch-depth: 1
+          path: niri
+
+      - name: Rust 1.100.0
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.100.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build niri
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export PKG_CONFIG_PATH="/usr/local/lib/aarch64-linux-gnu/pkgconfig:${PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          cd niri
+
+          # pango 1.42.4 == host pango; niri uses no v1_44-only pango API.
+          sed -i 's/features = \["v1_44"\]/features = ["v1_42"]/' Cargo.toml
+          grep -n 'pango = ' Cargo.toml
+
+          export RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,/opt/niri/lib"
+          export CARGO_PROFILE_RELEASE_LTO=off
+          export CARGO_PROFILE_RELEASE_DEBUG=0
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
+          cargo build --release --locked --bin niri \
+            --no-default-features --features "dbus,systemd" 2>&1 | tee /tmp/cargo-build.log
+
+          echo "== RPATH / NEEDED"
+          readelf -d target/release/niri | grep -E 'RPATH|RUNPATH|NEEDED' || true
+
+          echo "== undefined gbm symbols"
+          UND_GBM=$(readelf -Ws target/release/niri \
+            | awk '$7 == "UND" && $8 ~ /^gbm_/ { sub(/@.*/, "", $8); print $8 }' \
+            | sort -u)
+          echo "$UND_GBM"
+          for bad in gbm_bo_get_fd_for_plane gbm_bo_create_with_modifiers2 gbm_surface_create_with_modifiers2; do
+            if echo "$UND_GBM" | grep -qx "$bad"; then
+              echo "ERROR: niri references $bad which libmali does not export" >&2
+              exit 1
+            fi
+          done
+
+          # sanity check binary runs without a display
+          LD_LIBRARY_PATH="/usr/local/lib/aarch64-linux-gnu:${PREFIX}/lib" \
+            ./target/release/niri --version
+
+      - name: Package deb
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd niri
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "VER=$VER"
+
+          ROOT=/tmp/debroot
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/DEBIAN" \
+            "$ROOT/usr/bin" \
+            "$ROOT/usr/share/wayland-sessions" \
+            "$ROOT/usr/share/xdg-desktop-portal" \
+            "$ROOT/usr/lib/systemd/user" \
+            "$ROOT/usr/share/applications" \
+            "$ROOT/usr/share/icons/hicolor/256x256/apps" \
+            "$ROOT/usr/share/icons/hicolor/scalable/apps" \
+            "$ROOT/opt/niri/lib" "$ROOT/opt/niri/share"
+
+          install -Dm755 target/release/niri "$ROOT/usr/bin/niri"
+          install -Dm755 resources/niri-session "$ROOT/usr/bin/niri-session"
+          install -Dm644 resources/niri.desktop "$ROOT/usr/share/wayland-sessions/niri.desktop"
+          install -Dm644 resources/niri-portals.conf "$ROOT/usr/share/xdg-desktop-portal/niri-portals.conf"
+          install -Dm644 resources/niri.service "$ROOT/usr/lib/systemd/user/niri.service"
+          install -Dm644 resources/niri-shutdown.target "$ROOT/usr/lib/systemd/user/niri-shutdown.target"
+          install -Dm644 resources/rs.bxt.niri.desktop "$ROOT/usr/share/applications/rs.bxt.niri.desktop"
+          install -Dm644 resources/niri.png "$ROOT/usr/share/icons/hicolor/256x256/apps/niri.png"
+          install -Dm644 resources/niri.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/niri.svg"
+
+          cp -a /opt/niri/lib/libevdev.so* \
+                /opt/niri/lib/libinput.so* \
+                /opt/niri/lib/libseat.so* \
+                /opt/niri/lib/libdisplay-info.so* \
+                "$ROOT/opt/niri/lib/"
+          cp -a /opt/niri/share/libinput "$ROOT/opt/niri/share/"
+
+          # Work out runtime library dependencies from the Debian 10 packages.
+          mkdir -p debian
+          cat > debian/control <<'EOF'
+          Source: niri
+          Maintainer: klx1204 <klx1204@users.noreply.github.com>
+          Package: niri
+          Architecture: arm64
+          EOF
+          DEPENDS=$(dpkg-shlibdeps --ignore-missing-info -O \
+            "$ROOT/usr/bin/niri" \
+            $(find "$ROOT/opt/niri/lib" -name '*.so.*' -type f) 2>/tmp/shlibdeps.err \
+            | sed -n 's/^shlibs:Depends=//p')
+          cat /tmp/shlibdeps.err || true
+          echo "DEPENDS(before) = $DEPENDS"
+          if ! echo "$DEPENDS" | grep -q 'libwayland-server0'; then
+            DEPENDS="${DEPENDS}, libwayland-server0"
+          fi
+          echo "DEPENDS = $DEPENDS"
+
+          cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: niri
+          Version: ${VER}-1uos
+          Architecture: arm64
+          Maintainer: klx1204 <klx1204@users.noreply.github.com>
+          Installed-Size: $(du -sk "$ROOT" | cut -f1)
+          Depends: ${DEPENDS}
+          Recommends: alacritty | foot | kitty, fuzzel | wofi, swaybg, mako | dunst, swayidle, swaylock, xdg-desktop-portal
+          Section: x11
+          Priority: optional
+          Homepage: https://github.com/niri-wm/niri
+          Description: A scrollable-tiling Wayland compositor
+           niri arranges windows in columns on an infinite strip going to the right.
+           Built for UOS 20 arm64 (glibc 2.28) with private copies of the newer
+           libinput/libevdev/libseat/libdisplay-info under /opt/niri.
+          EOF
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          DEB="$GITHUB_WORKSPACE/dist/niri_${VER}-1uos_arm64.deb"
+          dpkg-deb --root-owner-group --build "$ROOT" "$DEB"
+          echo "== package info"
+          dpkg-deb -f "$DEB" Package Version Architecture Depends
+          echo "== package contents (top)"
+          dpkg-deb -c "$DEB" | head -40
+          echo "DEB=$DEB" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: niri-uos-arm64-build${{ github.run_number }}
+          path: dist/*.deb
+          if-no-files-found: error
