@@ -1,0 +1,72 @@
+--- a/src/backend/egl/display.rs
++++ b/src/backend/egl/display.rs
+@@ -664,7 +664,7 @@
+     ) -> Result<Dmabuf, Error> {
+         use crate::backend::allocator::dmabuf::DmabufFlags;
+ 
+-        if !self.extensions.has_image_base && !self.extensions.has_export_dmabuf {
++        if !self.extensions.has_image_base || !self.extensions.has_export_dmabuf {
+             return Err(Error::EglExtensionNotSupported(&[
+                 "EGL_KHR_image_base",
+                 "EGL_MESA_image_dma_buf_export",
+--- a/src/backend/renderer/multigpu/gbm.rs
++++ b/src/backend/renderer/multigpu/gbm.rs
+@@ -8,7 +8,7 @@
+ use crate::backend::{
+     SwapBuffersError,
+     allocator::{
+-        Allocator,
++        Allocator, Format, Fourcc, Modifier,
+         dmabuf::{AnyError, Dmabuf, DmabufAllocator},
+         gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+     },
+@@ -26,7 +26,7 @@
+         allocator::Buffer as BufferTrait,
+         egl::display::EGLBufferReader,
+         renderer::{
+-            Bind, ExportMem, ImportDma, ImportEgl, ImportMem,
++            Bind, ExportMem, ImportDma, ImportEgl, ImportMem, Texture,
+             multigpu::{Error as MultigpuError, MultiRenderer, MultiTexture, import_dmabuf_internal},
+         },
+     },
+@@ -285,7 +285,7 @@
+         + ImportEgl
+         + ExportMem
+         + 'static,
+-    R::TextureId: Clone + Send,
++    R::TextureId: Clone + Send + 'static,
+ {
+     fn bind_wl_display(&mut self, display: &wayland_server::DisplayHandle) -> Result<(), EGLError> {
+         self.render.renderer_mut().bind_wl_display(display)
+@@ -335,7 +335,30 @@
+             return res;
+         }
+ 
+-        Err(MultigpuError::DeviceMissing)
++        // Some drivers (e.g. libmali) support wl_drm/EGLImage import but lack
++        // EGL_MESA_image_dma_buf_export, so try_import_egl cannot export the
++        // image as a dmabuf. Fall back to importing the EGLImage directly into
++        // the render GPU via GL_OES_EGL_image.
++        let texture = self
++            .render
++            .renderer_mut()
++            .import_egl_buffer(buffer, surface, damage)
++            .map_err(MultigpuError::Render)?;
++        let size = texture.size();
++        let fourcc = texture.format().unwrap_or(Fourcc::Argb8888);
++        let mut multi = MultiTexture::from_surface(
++            surface,
++            size,
++            Format {
++                code: fourcc,
++                modifier: Modifier::Invalid,
++            },
++        );
++        if let Some(surface) = surface {
++            surface.data_map.insert_if_missing_threadsafe(|| multi.0.clone());
++        }
++        multi.insert_texture::<GbmGlesBackend<R, A>>(&self.render.renderer().context_id(), texture);
++        Ok(multi)
+     }
+ }
+ 

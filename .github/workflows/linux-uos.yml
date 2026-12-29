@@ -194,6 +194,7 @@ jobs:
           mv "../vendor/smithay-${SMITHAY_REV}" ../vendor/smithay
 
           patch -p1 -d ../vendor/smithay < ../uos/.uos/smithay-egl-fallback.patch
+          patch -p1 -d ../vendor/smithay < ../uos/.uos/smithay-wl-drm-import-fallback.patch
           # Drop the vendored repo's [workspace] table so Cargo treats it as a
           # plain path dependency.
           sed -i '/^\[workspace\]/,/^\]$/d' ../vendor/smithay/Cargo.toml
